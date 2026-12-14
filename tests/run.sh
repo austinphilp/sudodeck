@@ -135,5 +135,6 @@ python3 tests/edit_review.py
 python3 tests/presentation.py
 python3 tests/auth_retry.py
 python3 tests/interactive.py
+python3 tests/run_recovery.py
 
 echo 'SudoDeck tests passed'

@@ -26,6 +26,7 @@ import termios
 import textwrap
 import threading
 import time
+import traceback
 import unicodedata
 
 APP = "sudodeck"
@@ -63,6 +64,14 @@ GCLOUD_LOGIN_COMMAND = re.compile(
     r"\$ (gcloud auth (?:application-default )?login)\s+to (?:obtain new credentials|complete reauthentication)"
     r"|`(gcloud auth (?:application-default )?login)` to (?:reauthenticate|complete reauthentication)")
 REAUTH_SCAN_BYTES = 64 * 1024
+# Statuses for runs that SudoDeck itself failed to carry out. Both keep the item pending.
+LAUNCH_FAILED = "launch_failed"  # The script never started, so running it again is safe.
+ABORTED = "aborted"  # The script started but its result was never recorded, so its outcome is unknown.
+RETRY_STATUSES = (LAUNCH_FAILED, ABORTED)
+# Popen options that start the script in its own process group, so it can own the
+# terminal. Popen's process_group needs Python 3.11, and macOS's /usr/bin/python3 is
+# 3.9; on older versions setpgrp in the child makes the same setpgid(0, 0) call.
+NEW_PROCESS_GROUP = {"process_group": 0} if sys.version_info >= (3, 11) else {"preexec_fn": os.setpgrp}
 
 
 class QueueError(RuntimeError):
@@ -235,11 +244,13 @@ def latest_execution(item: dict) -> dict | None:
                 checked_file(path)
                 record = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(record, dict) and isinstance(record.get("status"), str):
-                    records.append(record)
+                    # started_at has one-second resolution, so a retry right after a
+                    # launch failure ties; the later-written record is the newer run.
+                    records.append((str(record.get("started_at", "")), path.stat().st_mtime_ns, record))
             except (OSError, json.JSONDecodeError, QueueError):
                 continue
     if records:
-        return max(records, key=lambda record: record.get("started_at", ""))
+        return max(records, key=lambda entry: entry[:2])[2]
     runs = item.get("runs", [])
     if isinstance(runs, list):
         valid = [record for record in runs if isinstance(record, dict) and isinstance(record.get("status"), str)]
@@ -274,20 +285,21 @@ def reauth_retry(record: dict | None) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def pending_reauth(item: dict) -> dict | None:
-    """Return the re-auth note when the current revision's last run failed on gcloud auth."""
+def current_attempt(item: dict) -> dict | None:
+    """Return the last run of the currently queued revision, unless that revision is denied."""
     record = latest_execution(item)
     if is_denied(item) or not record or record.get("sha256") != item.get("sha256"):
         return None
-    return reauth_retry(record)
+    return record
 
 
 def is_completed(item: dict) -> bool:
     record = latest_execution(item)
-    # A successful old run does not complete a subsequently edited payload, and a
-    # gcloud re-auth failure leaves the item pending for a manual retry.
-    return bool(record and record.get("status") != "running" and record.get("sha256") == item.get("sha256")
-                and not reauth_retry(record))
+    # A successful old run does not complete a subsequently edited payload. A gcloud
+    # re-auth failure, or a run SudoDeck itself failed to carry out, leaves the item
+    # pending for a manual retry.
+    return bool(record and record.get("status") not in ("running", *RETRY_STATUSES)
+                and record.get("sha256") == item.get("sha256") and not reauth_retry(record))
 
 
 def execution_label(item: dict) -> str:
@@ -304,6 +316,10 @@ def execution_label(item: dict) -> str:
         return f"PENDING REVISION (last {status}{suffix})"
     if reauth_retry(record):
         return f"PENDING RETRY (last {status}{suffix}, gcloud re-auth needed)"
+    if record["status"] == LAUNCH_FAILED:
+        return f"PENDING RETRY (last {status}, script not started)"
+    if record["status"] == ABORTED:
+        return f"PENDING RETRY (last {status}, outcome unknown)"
     return f"{status}{suffix}"
 
 
@@ -311,6 +327,22 @@ def reauth_hint(command: str | None) -> str:
     login = f"`{command}`" if command else \
         "`gcloud auth login` (or `gcloud auth application-default login` for application-default credentials)"
     return f"Google Cloud credentials need re-authentication. Run {login}, then run this item again from sudodeck review."
+
+
+def last_attempt_note(item: dict) -> str | None:
+    """Explain why the current revision is pending again after a run, if it is."""
+    record = current_attempt(item)
+    reauth = reauth_retry(record)
+    if reauth:
+        return reauth_hint(reauth.get("login_command"))
+    reason = display_text(record.get("reason", "no reason recorded")) if record else ""
+    if record and record["status"] == LAUNCH_FAILED:
+        return f"SudoDeck could not start the script ({reason}). Nothing ran; run it again from sudodeck review."
+    if record and record["status"] == ABORTED:
+        return (f"The script started, but SudoDeck stopped before recording its result ({reason}). "
+                f"It may have made changes; check its logs in {display_text(RUNS / item['id'] / str(record.get('id', '')))} "
+                "before running it again. Run asks you to confirm.")
+    return None
 
 
 def detect_gcloud_reauth(logs: tuple[pathlib.Path, ...]) -> dict | None:
@@ -386,7 +418,8 @@ def fields(item: dict) -> tuple[str, str, str, str]:
 
 
 def terminal_width() -> int:
-    return max(1, shutil.get_terminal_size(fallback=(80, 24)).columns)
+    # Before Python 3.11, a terminal with no size set reports 0 columns instead of the fallback.
+    return shutil.get_terminal_size(fallback=(80, 24)).columns or 80
 
 
 def styled(value: str, role: str) -> str:
@@ -480,9 +513,9 @@ def describe(item: dict, show_hash: bool = False) -> str:
         details.append(wrapped("Input: owner terminal (interactive; typed input is not logged)"))
     if show_hash:
         details.append(wrapped(f"SHA256: {display_text(item['sha256'])}"))
-    reauth = pending_reauth(item)
-    if reauth:
-        details.extend(["", wrapped(f"Last attempt: {reauth_hint(reauth.get('login_command'))}", indent="  ")])
+    note = last_attempt_note(item)
+    if note:
+        details.extend(["", wrapped(f"Last attempt: {note}", indent="  ")])
     denial = current_denial(item)
     if denial:
         details.extend(["", wrapped(f"Denied: {display_date(denial['denied_at'])} (revision {denial.get('revision', 0)})"),
@@ -717,21 +750,24 @@ def foreground(fd: int, group: int) -> None:
 
 def stop_group(process: subprocess.Popen) -> None:
     """Bound cancellation, including descendants that keep output pipes open."""
+    # macOS reports EPERM, not ESRCH, for a group with no member this user can signal,
+    # such as one left with only an exiting process or root-owned sudo children.
+    gone = (ProcessLookupError, PermissionError)
     try:
         os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
+    except gone:
         return
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
         process.poll()
         try:
             os.killpg(process.pid, 0)
-        except ProcessLookupError:
+        except gone:
             return
         time.sleep(0.02)
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except gone:
         pass
 
 
@@ -742,7 +778,7 @@ def copy_stream(source, destination, terminal):
         safe_terminal_write(terminal, chunk)
 
 
-def run_interactive(command: list[str], out, err) -> tuple[int | None, bool, bool]:
+def run_interactive(command: list[str], out, err, started) -> tuple[int | None, bool, bool]:
     fd = sys.stdin.fileno()
     owner_group, attributes = os.tcgetpgrp(fd), termios.tcgetattr(fd)
     process = None
@@ -768,7 +804,8 @@ def run_interactive(command: list[str], out, err) -> tuple[int | None, bool, boo
     background_output = signal.getsignal(signal.SIGTTOU)
     try:
         process = subprocess.Popen(command, stdin=fd, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, process_group=0)
+                                   stderr=subprocess.PIPE, **NEW_PROCESS_GROUP)
+        started(process, own_group=True)
         output.register(process.stdout, selectors.EVENT_READ, (out, sys.stdout))
         output.register(process.stderr, selectors.EVENT_READ, (err, sys.stderr))
         # Only the parent ignores TOSTOP after spawning; the child keeps normal job control.
@@ -815,6 +852,69 @@ def run_interactive(command: list[str], out, err) -> tuple[int | None, bool, boo
     return code if process is not None else None, interrupted, output_incomplete
 
 
+def run_closed_stdin(command: list[str], out, err, started) -> tuple[int, bool]:
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        started(process, own_group=False)
+        threads = [threading.Thread(target=copy_stream, args=(process.stdout, out, sys.stdout)),
+                   threading.Thread(target=copy_stream, args=(process.stderr, err, sys.stderr))]
+        for thread in threads: thread.start()
+        interrupted = False
+        try:
+            code = process.wait()
+        except KeyboardInterrupt:
+            interrupted = True
+            process.terminate()
+            code = process.wait()
+        for thread in threads: thread.join()
+        return code, interrupted
+    finally:
+        # A SudoDeck failure after the launch must not leave the script running unrecorded.
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def save_outcome(item: dict, run_dir: pathlib.Path, record: dict) -> None:
+    """Persist a finished run record and its summary in the item's metadata."""
+    atomic_json(run_dir / "result.json", record)
+    summary = {"run_id": record["id"], "started_at": record.get("started_at"), "status": record["status"],
+               "exit_code": record.get("exit_code")}
+    if "gcloud_reauth_required" in record:
+        summary["gcloud_reauth_required"] = record["gcloud_reauth_required"]
+    item.setdefault("runs", []).append(summary)
+    atomic_json(metadata_path(item["id"]), item)
+
+
+def execute(item: dict, snapshot: pathlib.Path, run_dir: pathlib.Path, record: dict, interactive: bool) -> None:
+    """Run the snapshot and fill in the record's result. Raises if the script never started."""
+    def started(process: subprocess.Popen, own_group: bool) -> None:
+        # Lets a later review tell whether this run's script outlived its launcher.
+        record.update({"pid": process.pid, "pgid": process.pid if own_group else None})
+        atomic_json(run_dir / "result.json", record)
+
+    stdout, stderr = pathlib.Path(record["stdout"]), pathlib.Path(record["stderr"])
+    with stdout.open("wb") as out, stderr.open("wb") as err:
+        try:
+            command = ["/bin/sh", str(snapshot), *item.get("arguments", [])]
+            if interactive:
+                code, interrupted, incomplete = run_interactive(command, out, err, started)
+                record["output_incomplete"] = incomplete
+            else:
+                code, interrupted = run_closed_stdin(command, out, err, started)
+            record.update({"ended_at": now(), "status": "interrupted" if interrupted else
+                           "succeeded" if code == 0 else "failed", "exit_code": code})
+        except (OSError, termios.error) as exc:
+            if record.get("pid") is None:
+                raise
+            record.update({"ended_at": now(), "status": "failed", "reason": str(exc)})
+    reauth = detect_gcloud_reauth((stderr, stdout)) if record["status"] == "failed" and record["exit_code"] else None
+    if reauth:
+        # Names the revision so JSON readers can tell whether it still applies.
+        reauth["sha256"] = record["sha256"]
+        record["gcloud_reauth_required"] = reauth
+
+
 def run(item: dict) -> None:
     interactive = interactive_terminal(item)
     verify(item)
@@ -824,59 +924,31 @@ def run(item: dict) -> None:
     run_dir = RUNS / item["id"] / run_id
     private_dir(run_dir.parent)
     private_dir(run_dir)
-    stdout, stderr = run_dir / "stdout.log", run_dir / "stderr.log"
     record = {"id": run_id, "started_at": now(), "status": "running", "exit_code": None,
-              "sha256": item["sha256"], "stdout": str(stdout), "stderr": str(stderr),
+              "sha256": item["sha256"], "stdout": str(run_dir / "stdout.log"), "stderr": str(run_dir / "stderr.log"),
               "stdin_mode": "terminal" if interactive else "closed", "uid": os.getuid(), "gid": os.getgid()}
     atomic_json(run_dir / "result.json", record)
     try:
         snapshot = execution_snapshot(item, run_dir)
     except QueueError as exc:
         record.update({"ended_at": now(), "status": "rejected", "reason": str(exc)})
-        atomic_json(run_dir / "result.json", record)
-        item["runs"].append({"run_id": run_id, "started_at": record["started_at"], "status": record["status"], "exit_code": None})
-        atomic_json(metadata_path(item["id"]), item)
+        save_outcome(item, run_dir, record)
         print(f"Not run: {exc}. A rejected-run record was saved in {run_dir}", file=sys.stderr)
         return
     print(f"Running; logs: {run_dir}")
-    with stdout.open("wb") as out, stderr.open("wb") as err:
-        try:
-            command = ["/bin/sh", str(snapshot), *item.get("arguments", [])]
-            if interactive:
-                code, interrupted, incomplete = run_interactive(command, out, err)
-                record["output_incomplete"] = incomplete
-            else:
-                process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                threads = [threading.Thread(target=copy_stream, args=(process.stdout, out, sys.stdout)),
-                           threading.Thread(target=copy_stream, args=(process.stderr, err, sys.stderr))]
-                for thread in threads: thread.start()
-                interrupted = False
-                try:
-                    code = process.wait()
-                except KeyboardInterrupt:
-                    interrupted = True
-                    process.terminate()
-                    code = process.wait()
-                for thread in threads: thread.join()
-            record.update({"ended_at": now(), "status": "interrupted" if interrupted else
-                           "succeeded" if code == 0 else "failed", "exit_code": code})
-        except (OSError, termios.error) as exc:
-            record.update({"ended_at": now(), "status": "failed", "reason": str(exc)})
-        reauth = detect_gcloud_reauth((stderr, stdout)) if record["status"] == "failed" and record["exit_code"] else None
-        if reauth:
-            # Names the revision so JSON readers can tell whether it still applies.
-            reauth["sha256"] = record["sha256"]
-            record["gcloud_reauth_required"] = reauth
-        atomic_json(run_dir / "result.json", record)
-    summary = {"run_id": run_id, "started_at": record["started_at"], "status": record["status"], "exit_code": record["exit_code"]}
-    if reauth:
-        summary["gcloud_reauth_required"] = reauth
-    item["runs"].append(summary)
-    atomic_json(metadata_path(item["id"]), item)
+    try:
+        execute(item, snapshot, run_dir, record, interactive)
+    except Exception as exc:  # Any SudoDeck failure is recorded, never left "running".
+        status = LAUNCH_FAILED if record.get("pid") is None else ABORTED
+        record.update({"ended_at": now(), "status": status, "reason": f"{type(exc).__name__}: {exc}"})
+        save_outcome(item, run_dir, record)
+        traceback.print_exc()
+        print(f"{status}: {record['reason']}\nKept pending. {last_attempt_note(item)}", file=sys.stderr)
+        return
+    save_outcome(item, run_dir, record)
     print(f"{record['status']} (exit {record['exit_code']}); stdout/stderr saved in {run_dir}")
-    if reauth:
-        print(f"Kept pending. {reauth['hint']}")
+    if "gcloud_reauth_required" in record:
+        print(f"Kept pending. {record['gcloud_reauth_required']['hint']}")
 
 
 def deny(item: dict) -> None:
@@ -908,18 +980,26 @@ def deny(item: dict) -> None:
     print("Denied; the queued revision was not executed and is hidden from normal review.")
 
 
+def typed_confirmation(prompt: str, word: str, cancelled: str) -> bool:
+    """Return True only when the owner types the exact word; closed input never confirms."""
+    try:
+        confirmation = input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        print(cancelled, file=sys.stderr)
+        return False
+    if confirmation != word:
+        print(cancelled)
+        return False
+    return True
+
+
 def reconsider(item: dict) -> None:
     denial = current_denial(item)
     if not denial:
         print("This revision is not currently denied.")
         return
-    try:
-        confirmation = input("Type RECONSIDER to return this denied revision to pending review: ")
-    except (EOFError, KeyboardInterrupt):
-        print("Reconsideration cancelled; queue unchanged.", file=sys.stderr)
-        return
-    if confirmation != "RECONSIDER":
-        print("Reconsideration cancelled; queue unchanged.")
+    if not typed_confirmation("Type RECONSIDER to return this denied revision to pending review: ", "RECONSIDER",
+                              "Reconsideration cancelled; queue unchanged."):
         return
     current = load(item["id"])
     active = current_denial(current)
@@ -930,6 +1010,76 @@ def reconsider(item: dict) -> None:
     atomic_json(metadata_path(current["id"]), current)
     item.clear(); item.update(current)
     print("Denial retained in history; this revision is pending review again and was not executed.")
+
+
+def script_alive(record: dict) -> bool:
+    """Whether the run's recorded script process, or its process group, may still exist."""
+    pid, pgid = record.get("pid"), record.get("pgid")
+    try:
+        if isinstance(pgid, int) and pgid > 1:
+            os.killpg(pgid, 0)
+        elif isinstance(pid, int) and pid > 1:
+            os.kill(pid, 0)
+        else:
+            return False
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Something owned by another user (a sudo child, or a reused PID) still exists.
+        return True
+    return True
+
+
+def recover_stale_runs() -> None:
+    """Close out runs left "running" by a SudoDeck process that has exited.
+
+    Only review runs scripts, and it holds the queue lock for its whole session. Under
+    that lock, a "running" record therefore belongs to a launcher that crashed, was
+    killed or lost its terminal. Its script is recorded as aborted once it has exited;
+    a script that is still running stays "running" until the owner abandons it.
+    """
+    for item in items():
+        run_root = RUNS / item["id"]
+        if not run_root.is_dir() or run_root.is_symlink():
+            continue
+        for path in sorted(run_root.glob("*/result.json")):
+            try:
+                checked_file(path)
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, QueueError):
+                continue
+            if not isinstance(record, dict) or record.get("status") != "running" or script_alive(record):
+                continue
+            record.update({"ended_at": now(), "status": ABORTED,
+                           "reason": "SudoDeck exited before recording this run's result"})
+            record.setdefault("id", path.parent.name)
+            save_outcome(item, path.parent, record)
+            print(f"Recovered run {display_text(record['id'])} of {display_text(fields(item)[0])}: "
+                  "it was left running by a SudoDeck session that exited. Recorded as aborted.")
+
+
+def run_allowed(item: dict, include_ran: bool) -> bool:
+    """Check whether Run may start now; confirm first when an earlier run's outcome is unknown."""
+    record = latest_execution(item)
+    if record and record.get("status") == "running":
+        pid = record.get("pgid") or record.get("pid")
+        print(f"Run {display_text(record.get('id'))} is still running as process {display_text(pid)}, "
+              "started by a SudoDeck session that has exited. Stop that process first, or abandon the run: "
+              "SudoDeck records it as aborted and keeps this item pending, but does not stop the process.")
+        if typed_confirmation("Type ABANDON to record that run as aborted: ", "ABANDON", "Run unchanged."):
+            run_dir = RUNS / item["id"] / str(record["id"])
+            record.update({"ended_at": now(), "status": ABORTED,
+                           "reason": f"abandoned by the owner while process {pid} still appeared to be running"})
+            save_outcome(item, run_dir, record)
+            print("Recorded as aborted; the item is pending. Choose r to run it again.")
+        return False
+    if is_completed(item) and not include_ran:
+        print("Completed items require --include-ran for a deliberate rerun.")
+        return False
+    if record and record.get("status") == ABORTED and record.get("sha256") == item.get("sha256"):
+        print(f"Last attempt: {last_attempt_note(item)}")
+        return typed_confirmation("Type RUN AGAIN to run this item again: ", "RUN AGAIN", "Run cancelled; nothing ran.")
+    return True
 
 
 def visible_items(include_ran: bool, include_denied: bool) -> list[dict]:
@@ -957,6 +1107,7 @@ def review_prompt(item: dict, configured_action: str) -> tuple[str, str | None]:
 
 def review(show_hash: bool = False, include_ran: bool = False, include_denied: bool = False) -> int:
     with lock():
+        recover_stale_runs()
         queued = visible_items(include_ran, include_denied)
         if not queued:
             print("No pending scripts. Use --include-ran for completed history or --include-denied to reconsider denied revisions.")
@@ -983,11 +1134,7 @@ def review(show_hash: bool = False, include_ran: bool = False, include_denied: b
                 elif action == "a": ask(item)
                 elif action == "c" and is_denied(item): reconsider(item)
                 elif action == "r":
-                    if latest_execution(item) and latest_execution(item).get("status") == "running":
-                        print("This item has a run in progress; inspect results before attempting another run.")
-                    elif is_completed(item) and not include_ran:
-                        print("Completed items require --include-ran for a deliberate rerun.")
-                    else:
+                    if run_allowed(item, include_ran):
                         run(item); break
                 elif action == "d" and not is_denied(item):
                     deny(item)
@@ -1014,9 +1161,9 @@ def list_items(args: argparse.Namespace) -> int:
         print(wrapped(f"Added: {display_date(item['created_at'])}"))
         if args.show_sha256:
             print(wrapped(f"SHA256: {display_text(item['sha256'])}"))
-        reauth = pending_reauth(item)
-        if reauth:
-            print(wrapped(f"Last attempt: {reauth_hint(reauth.get('login_command'))}", indent="  "))
+        note = last_attempt_note(item)
+        if note:
+            print(wrapped(f"Last attempt: {note}", indent="  "))
     return 0
 
 
