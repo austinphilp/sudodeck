@@ -84,6 +84,10 @@ for path in (os.environ["DENIED_LIST"], os.environ["DENIED_RESULTS"], os.environ
     text = json.dumps(value)
     assert "not approved" in text and "denial_id" in text
 PY
+# Run is not offered for a denied revision; typing r anyway must not execute it.
+printf 'r\nq\n' | python3 "$root/sudodeck.py" review --include-denied > "$work/denied-run.out"
+grep -q 'This revision is denied' "$work/denied-run.out"
+test ! -d "$SUDODECK_HOME/runs/$denied_id"
 printf 'c\nRECONSIDER\nq\n' | python3 "$root/sudodeck.py" review --include-denied > "$work/reconsider.out"
 grep -q 'Denial retained in history' "$work/reconsider.out"
 python3 "$root/sudodeck.py" list > "$work/reconsider-list.out"

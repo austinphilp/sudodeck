@@ -887,7 +887,7 @@ def save_outcome(item: dict, run_dir: pathlib.Path, record: dict) -> None:
 
 
 def execute(item: dict, snapshot: pathlib.Path, run_dir: pathlib.Path, record: dict, interactive: bool) -> None:
-    """Run the snapshot and fill in the record's result. Raises if the script never started."""
+    """Run the snapshot and fill in the record's result. Raises if SudoDeck itself failed."""
     def started(process: subprocess.Popen, own_group: bool) -> None:
         # Lets a later review tell whether this run's script outlived its launcher.
         record.update({"pid": process.pid, "pgid": process.pid if own_group else None})
@@ -895,19 +895,16 @@ def execute(item: dict, snapshot: pathlib.Path, run_dir: pathlib.Path, record: d
 
     stdout, stderr = pathlib.Path(record["stdout"]), pathlib.Path(record["stderr"])
     with stdout.open("wb") as out, stderr.open("wb") as err:
-        try:
-            command = ["/bin/sh", str(snapshot), *item.get("arguments", [])]
-            if interactive:
-                code, interrupted, incomplete = run_interactive(command, out, err, started)
-                record["output_incomplete"] = incomplete
-            else:
-                code, interrupted = run_closed_stdin(command, out, err, started)
-            record.update({"ended_at": now(), "status": "interrupted" if interrupted else
-                           "succeeded" if code == 0 else "failed", "exit_code": code})
-        except (OSError, termios.error) as exc:
-            if record.get("pid") is None:
-                raise
-            record.update({"ended_at": now(), "status": "failed", "reason": str(exc)})
+        command = ["/bin/sh", str(snapshot), *item.get("arguments", [])]
+        if interactive:
+            code, interrupted, incomplete = run_interactive(command, out, err, started)
+            record["output_incomplete"] = incomplete
+        else:
+            code, interrupted = run_closed_stdin(command, out, err, started)
+    if record.get("pid") is None:
+        raise QueueError("cancelled before the script started")
+    record.update({"ended_at": now(), "status": "interrupted" if interrupted else
+                   "succeeded" if code == 0 else "failed", "exit_code": code})
     reauth = detect_gcloud_reauth((stderr, stdout)) if record["status"] == "failed" and record["exit_code"] else None
     if reauth:
         # Names the revision so JSON readers can tell whether it still applies.
@@ -1060,6 +1057,9 @@ def recover_stale_runs() -> None:
 
 def run_allowed(item: dict, include_ran: bool) -> bool:
     """Check whether Run may start now; confirm first when an earlier run's outcome is unknown."""
+    if is_denied(item):
+        print("This revision is denied; choose c to reconsider it before running.")
+        return False
     record = latest_execution(item)
     if record and record.get("status") == "running":
         pid = record.get("pgid") or record.get("pid")

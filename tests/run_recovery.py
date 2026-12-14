@@ -145,6 +145,7 @@ class RunRecoveryTests(unittest.TestCase):
 
         result = self.cli("review", input="r\nRUN AGAIN\n")
         self.assertIn("Recorded as aborted", result.stdout)
+        self.assertIn("Type RUN AGAIN", result.stdout)
         self.assertIn("fixture-finished", result.stdout)
         self.assertEqual(self.executions(), 1)
         statuses = sorted(record["status"] for record in self.records())

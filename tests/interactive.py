@@ -365,7 +365,7 @@ print("detached-holder-started", flush=True)
         self.assertIs(record["output_incomplete"], True)
 
 
-    def test_log_write_failure_restores_terminal_and_saves_failed_receipt(self):
+    def test_log_write_failure_restores_terminal_and_saves_aborted_receipt(self):
         item_id = self.python_fixture("""import sys, termios, time
 settings = termios.tcgetattr(0)
 settings[3] &= ~termios.ECHO
@@ -392,8 +392,10 @@ runpy.run_path(%r, run_name='__main__')
         terminal.send(b"r\n")
         self.assertEqual(terminal.finish(), 0)
         self.assertEqual(termios.tcgetattr(terminal.fd), terminal.initial_attributes)
-        _, record = self.assert_audit(item_id, "failed")
+        # SudoDeck's own failure after the launch: outcome unknown, item stays pending.
+        _, record = self.assert_audit(item_id, "aborted")
         self.assertIn("fixture log device full", record["reason"])
+        self.assertIn(item_id, self.cli("list").stdout)
 
     def test_final_receipt_failure_is_recovered_as_aborted_and_needs_confirmation(self):
         marker = self.work / "execution-count"

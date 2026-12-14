@@ -57,11 +57,11 @@ Only a run with status `failed` and a nonzero exit code is checked. Successful a
 If SudoDeck itself fails while starting or running a script, it records that run instead of leaving it `running`, and the item stays pending:
 
 - `launch_failed`: SudoDeck failed before the script started, for example when the process could not be created. Nothing ran. Run starts it again as usual. Review and `list` show `PENDING RETRY (last LAUNCH_FAILED, script not started)` and the error.
-- `aborted`: the script started, but SudoDeck stopped before recording its result. The script may have made changes. Review shows `PENDING RETRY (last ABORTED, outcome unknown)` and the log directory, and Run asks you to type `RUN AGAIN` first.
+- `aborted`: the script started, but SudoDeck failed or stopped before recording its result, for example when a log write failed. The script may have made changes. Review shows `PENDING RETRY (last ABORTED, outcome unknown)` and the log directory, and Run asks you to type `RUN AGAIN` first.
 
 The run record's `reason` holds the error, and review prints the traceback.
 
-Only `review` runs scripts, and it holds the queue lock for its whole session. When a review starts, any record still marked `running` therefore belongs to a SudoDeck process that crashed, was killed or lost its terminal. Review records each such run as `aborted`. Older records that have no recorded process ID are treated the same way. If the script's recorded process or process group still exists, the run stays `running`, and Run asks you to stop that process or type `ABANDON`. Abandoning records the run as `aborted` without stopping the process.
+Only `review` runs scripts, and it holds the queue lock for its whole session. When a review starts, any record still marked `running` therefore belongs to a SudoDeck process that crashed, was killed or lost its terminal. Review records each such run as `aborted`. Older records that have no recorded process ID are treated the same way. If the script's recorded process still exists (for an interactive run, any process in its process group), the run stays `running`, and Run asks you to stop that process or type `ABANDON`. Abandoning records the run as `aborted` without stopping the process.
 
 ## Interactive scripts
 
