@@ -308,19 +308,41 @@ assert sys.stdin.readline().strip() == "fixture-answer"
         self.assertEqual(termios.tcgetattr(terminal.fd), attributes)
         self.assert_audit(item_id, "succeeded")
 
-    def test_spawn_error_restores_terminal_and_saves_failed_receipt(self):
-        item_id = self.enqueue("echo must-not-execute")
-        launcher = ("import runpy,sys; from unittest.mock import patch; "
-                    f"sys.argv=[{str(APP)!r}, 'review']; "
-                    "patcher=patch('subprocess.Popen', side_effect=OSError('fixture launch denied')); "
-                    f"patcher.start(); runpy.run_path({str(APP)!r}, run_name='__main__')")
-        terminal = self.terminal([sys.executable, "-c", launcher])
-        terminal.send(b"r\n")
-        self.assertEqual(terminal.finish(), 0)
-        self.assertEqual(termios.tcgetattr(terminal.fd), terminal.initial_attributes)
-        _, record = self.assert_audit(item_id, "failed")
-        self.assertIsNone(record["exit_code"])
-        self.assertIn("fixture launch denied", record["reason"])
+    def test_launch_error_is_recorded_and_item_can_run_again(self):
+        # A launch error once left the run "running" forever and blocked every later Run.
+        # The TypeError is the real one Popen raised for process_group on Python < 3.11.
+        # Ctrl-C before the process exists must also count as "not started".
+        for error, reason in (("OSError('fixture launch denied')", "OSError: fixture launch denied"),
+                              ("TypeError(\"__init__() got an unexpected keyword argument 'process_group'\")",
+                               "TypeError: __init__() got an unexpected keyword argument 'process_group'"),
+                              ("KeyboardInterrupt()", "QueueError: cancelled before the script started")):
+            with self.subTest(error=error):
+                marker = self.work / "launch-error-executions"
+                marker.unlink(missing_ok=True)
+                item_id = self.enqueue('echo ran >> "$1"; echo fixture-ran', arguments=(str(marker),))
+                launcher = ("import runpy,sys; from unittest.mock import patch; "
+                            f"sys.argv=[{str(APP)!r}, 'review']; "
+                            f"patcher=patch('subprocess.Popen', side_effect={error}); "
+                            f"patcher.start(); runpy.run_path({str(APP)!r}, run_name='__main__')")
+                terminal = self.terminal([sys.executable, "-c", launcher])
+                terminal.send(b"r\n")
+                self.assertEqual(terminal.finish(), 0)
+                self.assertEqual(termios.tcgetattr(terminal.fd), terminal.initial_attributes)
+                _, record = self.assert_audit(item_id, "launch_failed")
+                self.assertIsNone(record["exit_code"])
+                self.assertEqual(record["reason"], reason)
+                self.assertFalse(marker.exists())
+                self.assertIn(b"Kept pending", terminal.output)
+                self.assertIn(item_id, self.cli("list").stdout)
+
+                terminal = self.terminal()
+                self.assertIn(b"PENDING RETRY (last LAUNCH_FAILED", terminal.output)
+                terminal.send(b"r\n")
+                terminal.expect(b"fixture-ran")
+                self.assertEqual(terminal.finish(), 0)
+                self.assertEqual(marker.read_text(), "ran\n")
+                runs = self.metadata(item_id)["runs"]
+                self.assertEqual([run["status"] for run in runs], ["launch_failed", "succeeded"])
 
     def test_detached_output_holder_cannot_block_receipt(self):
         pid_path = self.work / "detached.pid"
@@ -346,7 +368,7 @@ print("detached-holder-started", flush=True)
         self.assertIs(record["output_incomplete"], True)
 
 
-    def test_log_write_failure_restores_terminal_and_saves_failed_receipt(self):
+    def test_log_write_failure_restores_terminal_and_saves_aborted_receipt(self):
         item_id = self.python_fixture("""import sys, termios, time
 settings = termios.tcgetattr(0)
 settings[3] &= ~termios.ECHO
@@ -373,10 +395,12 @@ runpy.run_path(%r, run_name='__main__')
         terminal.send(b"r\n")
         self.assertEqual(terminal.finish(), 0)
         self.assertEqual(termios.tcgetattr(terminal.fd), terminal.initial_attributes)
-        _, record = self.assert_audit(item_id, "failed")
+        # SudoDeck's own failure after the launch: outcome unknown, item stays pending.
+        _, record = self.assert_audit(item_id, "aborted")
         self.assertIn("fixture log device full", record["reason"])
+        self.assertIn(item_id, self.cli("list").stdout)
 
-    def test_final_receipt_failure_is_uncertain_and_cannot_auto_rerun(self):
+    def test_final_receipt_failure_is_recovered_as_aborted_and_needs_confirmation(self):
         marker = self.work / "execution-count"
         item_id = self.python_fixture(r"""import pathlib, sys, termios
 settings = termios.tcgetattr(0)
@@ -409,10 +433,16 @@ runpy.run_path(%r, run_name='__main__')
         _, record = self.receipt(item_id)
         self.assertEqual(record["status"], "running")
         self.assertNotIn("ended_at", record)
+        # The script ran but its result is unknown: the next review records the run as
+        # aborted and keeps the item pending, but Run must not repeat it without a typed
+        # confirmation.
         result = self.cli("review", input="r\nq\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("run in progress", result.stdout)
-        self.receipt(item_id)  # Still exactly one uncertain run, not a retry.
+        self.assertIn("Recorded as aborted", result.stdout)
+        self.assertIn("PENDING RETRY (last ABORTED, outcome unknown)", result.stdout)
+        self.assertIn("Run cancelled; nothing ran.", result.stdout)
+        _, record = self.receipt(item_id)  # Still exactly one run, not a retry.
+        self.assertEqual(record["status"], "aborted")
         self.assertEqual(marker.read_text(), "one execution\n")
 
 
