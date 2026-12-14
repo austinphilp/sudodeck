@@ -771,11 +771,23 @@ def stop_group(process: subprocess.Popen) -> None:
         pass
 
 
-def copy_stream(source, destination, terminal):
+def copy_stream(source, destination, terminal, failures: list) -> None:
+    """Copy output to its log and the terminal; a failed log write is reported in failures."""
+    # Keep draining after a failure so the script never blocks on a full pipe.
     # read1 returns available bytes, including input() prompts with no newline.
+    logging = True
     while chunk := source.read1(4096):
-        destination.write(chunk); destination.flush()
-        safe_terminal_write(terminal, chunk)
+        if logging:
+            try:
+                destination.write(chunk); destination.flush()
+            except OSError as exc:
+                failures.append(exc)
+                logging = False
+        try:
+            safe_terminal_write(terminal, chunk)
+        except OSError:
+            # A disconnected terminal must not stop private log capture.
+            pass
 
 
 def run_interactive(command: list[str], out, err, started) -> tuple[int | None, bool, bool]:
@@ -856,8 +868,9 @@ def run_closed_stdin(command: list[str], out, err, started) -> tuple[int, bool]:
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         started(process, own_group=False)
-        threads = [threading.Thread(target=copy_stream, args=(process.stdout, out, sys.stdout)),
-                   threading.Thread(target=copy_stream, args=(process.stderr, err, sys.stderr))]
+        failures = []
+        threads = [threading.Thread(target=copy_stream, args=(process.stdout, out, sys.stdout, failures)),
+                   threading.Thread(target=copy_stream, args=(process.stderr, err, sys.stderr, failures))]
         for thread in threads: thread.start()
         interrupted = False
         try:
@@ -867,6 +880,8 @@ def run_closed_stdin(command: list[str], out, err, started) -> tuple[int, bool]:
             process.terminate()
             code = process.wait()
         for thread in threads: thread.join()
+        if failures:
+            raise failures[0]
         return code, interrupted
     finally:
         # A SudoDeck failure after the launch must not leave the script running unrecorded.
@@ -901,7 +916,8 @@ def execute(item: dict, snapshot: pathlib.Path, run_dir: pathlib.Path, record: d
             record["output_incomplete"] = incomplete
         else:
             code, interrupted = run_closed_stdin(command, out, err, started)
-    if record.get("pid") is None:
+    if code is None:
+        # run_interactive returns no exit code only when it never created the process.
         raise QueueError("cancelled before the script started")
     record.update({"ended_at": now(), "status": "interrupted" if interrupted else
                    "succeeded" if code == 0 else "failed", "exit_code": code})
@@ -935,7 +951,7 @@ def run(item: dict) -> None:
     print(f"Running; logs: {run_dir}")
     try:
         execute(item, snapshot, run_dir, record, interactive)
-    except Exception as exc:  # Any SudoDeck failure is recorded, never left "running".
+    except (Exception, KeyboardInterrupt) as exc:  # Any SudoDeck failure is recorded, never left "running".
         status = LAUNCH_FAILED if record.get("pid") is None else ABORTED
         record.update({"ended_at": now(), "status": status, "reason": f"{type(exc).__name__}: {exc}"})
         save_outcome(item, run_dir, record)

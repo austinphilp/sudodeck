@@ -129,6 +129,39 @@ class RunRecoveryTests(unittest.TestCase):
         self.assertEqual(self.executions(), 1)
         self.assertIn(self.item_id, self.cli("list").stdout)
 
+    def test_closed_stdin_log_write_failure_is_aborted_without_hanging(self):
+        # A failed log write used to kill the copy thread silently: the run was recorded
+        # as succeeded, and output larger than the pipe buffer then blocked review forever.
+        self.cli("review", input="d\n\n")  # Deny the waiting fixture so review runs only this one.
+        source = self.work / "noisy.sh"
+        source.write_text("#!/bin/sh\nyes x | head -c 300000\necho noisy-done\n")
+        source.chmod(0o700)
+        noisy_id = self.cli("add", str(source), "--title", "Noisy fixture", "--summary", "x",
+                            "--affects", "Temporary test files", "--risks", "None").stdout.strip()
+        launcher = """import errno, pathlib, runpy, sys
+original = pathlib.Path.open
+class FailingLog:
+    def __init__(self, handle): self.handle = handle
+    def __enter__(self): return self
+    def __exit__(self, *args): return self.handle.__exit__(*args)
+    def write(self, chunk): raise OSError(errno.ENOSPC, 'fixture log device full')
+    def flush(self): self.handle.flush()
+def patched(path, *args, **kwargs):
+    handle = original(path, *args, **kwargs)
+    return FailingLog(handle) if path.name == 'stdout.log' and args == ('wb',) else handle
+pathlib.Path.open = patched
+sys.argv = [%r, 'review']
+runpy.run_path(%r, run_name='__main__')
+""" % (str(APP), str(APP))
+        result = subprocess.run([sys.executable, "-c", launcher], env=self.environment, input="r\n",
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("noisy-done", result.stdout)
+        records = [json.loads(path.read_text()) for path in (self.queue / "runs" / noisy_id).glob("*/result.json")]
+        self.assertEqual([record["status"] for record in records], ["aborted"])
+        self.assertIn("fixture log device full", records[0]["reason"])
+        self.assertIn(noisy_id, self.cli("list").stdout)
+
     def test_legacy_running_record_without_pid_is_recovered(self):
         # The shape older SudoDeck versions left behind when Popen raised: no PID, empty logs.
         run_dir = self.queue / "runs" / self.item_id / "20261214T165605Z-dff4a1"

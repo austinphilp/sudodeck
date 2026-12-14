@@ -311,8 +311,11 @@ assert sys.stdin.readline().strip() == "fixture-answer"
     def test_launch_error_is_recorded_and_item_can_run_again(self):
         # A launch error once left the run "running" forever and blocked every later Run.
         # The TypeError is the real one Popen raised for process_group on Python < 3.11.
-        for error in ("OSError('fixture launch denied')",
-                      "TypeError(\"__init__() got an unexpected keyword argument 'process_group'\")"):
+        # Ctrl-C before the process exists must also count as "not started".
+        for error, reason in (("OSError('fixture launch denied')", "OSError: fixture launch denied"),
+                              ("TypeError(\"__init__() got an unexpected keyword argument 'process_group'\")",
+                               "TypeError: __init__() got an unexpected keyword argument 'process_group'"),
+                              ("KeyboardInterrupt()", "QueueError: cancelled before the script started")):
             with self.subTest(error=error):
                 marker = self.work / "launch-error-executions"
                 marker.unlink(missing_ok=True)
@@ -327,7 +330,7 @@ assert sys.stdin.readline().strip() == "fixture-answer"
                 self.assertEqual(termios.tcgetattr(terminal.fd), terminal.initial_attributes)
                 _, record = self.assert_audit(item_id, "launch_failed")
                 self.assertIsNone(record["exit_code"])
-                self.assertIn(error.split("(")[0] + ": ", record["reason"])
+                self.assertEqual(record["reason"], reason)
                 self.assertFalse(marker.exists())
                 self.assertIn(b"Kept pending", terminal.output)
                 self.assertIn(item_id, self.cli("list").stdout)
