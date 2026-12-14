@@ -780,13 +780,14 @@ def copy_stream(source, destination, terminal, failures: list) -> None:
         if logging:
             try:
                 destination.write(chunk); destination.flush()
-            except OSError as exc:
+            except Exception as exc:  # Any error, so this thread never dies with the pipe undrained.
                 failures.append(exc)
                 logging = False
         try:
             safe_terminal_write(terminal, chunk)
-        except OSError:
-            # A disconnected terminal must not stop private log capture.
+        except Exception:
+            # A disconnected terminal, or one whose encoding cannot show the text,
+            # must not stop private log capture.
             pass
 
 
