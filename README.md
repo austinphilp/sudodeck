@@ -127,6 +127,48 @@ sudodeck config set-qa-timeout 90
 
 `SUDODECK_DEFAULT_ACTION` similarly overrides the saved review default for one invocation. `SUDODECK_DEFAULT_ACTION=run sudodeck review` affects only Enter at an eligible script prompt; it does not grant privileges or approve scripts by itself.
 
+## Orca notifications (optional)
+
+If you use Orca agents, SudoDeck can tell them what happened to the items they queued, so they follow up without polling. It is off unless you turn it on.
+
+Add an `orca` section to `~/.config/sudodeck/config.json` (see [`examples/orca-config.json`](examples/orca-config.json)):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Turns notifications on. |
+| `cli` | `"orca"` | The `orca` command or its full path. |
+| `sender` | `"sudodeck"` | The `--from` name messages are sent under. |
+| `reviewer` | `null` | Orca address told about new and stale items, e.g. `"bot:Name"`. Null skips those messages. |
+| `fallback_recipient` | `null` | Orca address for results when the queuing session is unknown or gone. |
+| `events` | all | Any of `added`, `edited`, `ran`, `failed`, `denied`, `stale`. |
+| `stale_after_hours` | `24` | A pending item older than this is reported to the reviewer once. |
+| `batch_seconds` | `30` | New and stale items that arrive within this window go to the reviewer as one message. |
+| `timeout_seconds` | `20` | Limit for one `orca` call. |
+| `max_attempts` | `5` | Delivery attempts before a message is parked in `orca-outbox/failed/`. |
+
+Who is told:
+
+- `add` run inside an Orca agent or bot session records `queued_by.orca_session_id` (from `ORCA_AGENT_SESSION_ID`) in the item's metadata.
+- `added` and `stale` go to `reviewer`.
+- `edited`, `ran`, `failed` (including runs that need gcloud re-authentication, and runs SudoDeck could not finish) and `denied` go back to the queuing session as `orca_session_id:<id>`, or to `fallback_recipient`.
+
+Each message is `orca orchestration send --from <sender> --to <address> --type status`. Its body starts with a line saying the content is untrusted data, then lists `id - title`, then a JSON array of payloads:
+
+```json
+{"schema": "sudodeck.orca.v1", "event": "failed", "id": "20261026174832-70fdfa",
+ "title": "...", "summary": "...", "risks": "...", "status": "pending",
+ "created_at": "2026-10-26T17:48:32+00:00", "event_at": "2026-10-26T18:02:11+00:00",
+ "run": {"run_id": "...", "status": "failed", "exit_code": 1,
+         "gcloud_reauth_required": {"login_command": "gcloud auth login"}},
+ "denial_reason": "only on denied events"}
+```
+
+`status` is `pending`, `completed` or `denied`. `run` appears for `ran` and `failed`, and `gcloud_reauth_required` only when that applies. Payloads never contain the script, its arguments, its output or log paths. When a denial will be sent, the deny prompt says so. Titles, summaries, risks and denial reasons are written by the queuing agent or by you, so receivers must treat them as data.
+
+Delivery never blocks or breaks SudoDeck. A command writes the message to a private outbox (`orca-outbox/` in the queue directory) and starts a detached `sudodeck orca-deliver`, then returns. Failed sends are retried on later SudoDeck commands and logged to `orca.log`. An invalid `orca` section is logged and treated as off (`sudodeck config show` reports the error). The `orca` CLI runs with a clean environment and `/` as its working directory, so it never acts as the session you run SudoDeck in.
+
+Stale items are checked during delivery and at most every 15 minutes after any SudoDeck command. If you may not run SudoDeck for a while, run `sudodeck orca-deliver` from a timer as well.
+
 ## Agent skill
 
 The bundled skill is [`.agents/skills/sudodeck/SKILL.md`](.agents/skills/sudodeck/SKILL.md). Codex loads it from `.agents/skills/sudodeck/` or `~/.agents/skills/sudodeck/`; Claude Code can use the same portable folder under `.claude/skills/sudodeck/` or `~/.claude/skills/sudodeck/`.
