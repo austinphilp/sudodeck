@@ -652,13 +652,18 @@ def orca_deliver(_: argparse.Namespace) -> int:
             try:
                 entry = json.loads(path.read_text(encoding="utf-8"))
                 to, payload = entry["to"], entry["payload"]
-                if not isinstance(to, str) or not all(isinstance(payload.get(k), str) for k in ("event", "id", "title")):
+                if (not isinstance(to, str) or not all(isinstance(payload.get(k), str) for k in ("event", "id", "title"))
+                        or not isinstance(entry.get("batch"), bool) or not isinstance(entry.get("attempts", 0), int)
+                        or not isinstance(entry.get("fallback"), (str, type(None)))):
                     raise ValueError("bad entry")
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 # Park it, so one bad file can never hold up the messages grouped with it.
                 orca_log(f"parked unreadable outbox entry {path.name}: {type(exc).__name__}")
-                private_dir(OUTBOX / "failed")
-                os.replace(path, OUTBOX / "failed" / path.name)
+                try:
+                    private_dir(OUTBOX / "failed")
+                    os.replace(path, OUTBOX / "failed" / path.name)
+                except OSError:
+                    pass  # already gone
                 continue
             key = (to, True) if entry.get("batch") else (to, path.name)
             groups.setdefault(key, []).append((path, entry))
@@ -1254,9 +1259,9 @@ def deny(item: dict) -> None:
     try:
         prompt = "Reason for denial (optional; blank allowed): "
         config = orca_config()
-        origin = item.get("queued_by") if isinstance(item.get("queued_by"), dict) else None
-        if config and "denied" in config["events"] and (origin or config["fallback_recipient"]):
-            prompt = "Reason for denial (optional; sent to the queuing agent through Orca): "
+        origin = item.get("queued_by") if isinstance(item.get("queued_by"), dict) else {}
+        if config and "denied" in config["events"] and (origin.get("orca_session_id") or config["fallback_recipient"]):
+            prompt = "Reason for denial (optional; sent through Orca to the agent that queued it): "
         reason = input(prompt)
     except (EOFError, KeyboardInterrupt):
         print("Denial cancelled; queue unchanged.", file=sys.stderr)

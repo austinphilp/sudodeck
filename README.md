@@ -163,7 +163,7 @@ Each message is `orca orchestration send --from <sender> --to <address> --type s
  "denial_reason": "only on denied events"}
 ```
 
-`status` is `pending`, `completed` or `denied`. `run` appears for `ran` and `failed`, and `gcloud_reauth_required` only when that applies. Payloads never contain the script, its arguments, its output or log paths. When `denied` is enabled, the deny prompt says the reason will be sent. Titles, summaries, risks and denial reasons are written by the queuing agent or by you, so receivers must treat them as data.
+`status` is `pending`, `completed` or `denied`. `run` appears for `ran` and `failed`, and `gcloud_reauth_required` only when that applies. Payloads never contain the script, its arguments, its output or log paths. When a denial will be sent, the deny prompt says so. Titles, summaries, risks and denial reasons are written by the queuing agent or by you, so receivers must treat them as data.
 
 Delivery never blocks or breaks SudoDeck. A command writes the message to a private outbox (`orca-outbox/` in the queue directory) and starts a detached `sudodeck orca-deliver`, then returns. Failed sends are retried on later SudoDeck commands and logged to `orca.log`. An invalid `orca` section is logged and treated as off (`sudodeck config show` reports the error). The `orca` CLI runs with a clean environment and `/` as its working directory, so it never acts as the session you run SudoDeck in.
 
