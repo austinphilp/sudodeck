@@ -651,12 +651,17 @@ def orca_deliver(_: argparse.Namespace) -> int:
             tried.add(path.name)
             try:
                 entry = json.loads(path.read_text(encoding="utf-8"))
-                to = entry["to"]
-                key = (to, True) if entry.get("batch") else (to, path.name)
-                groups.setdefault(key, []).append((path, entry))
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                orca_log(f"dropped unreadable outbox entry {path.name}: {type(exc).__name__}")
-                path.unlink(missing_ok=True)
+                to, payload = entry["to"], entry["payload"]
+                if not isinstance(to, str) or not all(isinstance(payload.get(k), str) for k in ("event", "id", "title")):
+                    raise ValueError("bad entry")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                # Park it, so one bad file can never hold up the messages grouped with it.
+                orca_log(f"parked unreadable outbox entry {path.name}: {type(exc).__name__}")
+                private_dir(OUTBOX / "failed")
+                os.replace(path, OUTBOX / "failed" / path.name)
+                continue
+            key = (to, True) if entry.get("batch") else (to, path.name)
+            groups.setdefault(key, []).append((path, entry))
         for (to, _), members in groups.items():
             try:
                 deliver_group(config, to, members)
@@ -682,51 +687,6 @@ def deliver_group(config: dict, to: str, members: list) -> None:
             orca_log(f"gave up on {entry['payload']['event']} for {entry['payload']['id']} to {to}")
         else:
             atomic_json(path, entry)
-    import fcntl
-    private_dir(OUTBOX)
-    handle = (OUTBOX / ".lock").open("a+")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return 0  # another deliverer is running and will pick up new entries
-    orca_check_stale(config)
-    if any(b'"batch": true' in p.read_bytes() for p in OUTBOX.glob("*.json")):
-        time.sleep(config["batch_seconds"])  # let a burst of queued items go out as one message
-    for _round in range(10):
-        paths = sorted(OUTBOX.glob("*.json"))
-        if not paths:
-            break
-        groups: dict[tuple, list] = {}
-        for path in paths:
-            try:
-                entry = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                path.unlink(missing_ok=True)
-                continue
-            key = (entry["to"], entry.get("batch")) if entry.get("batch") else (entry["to"], path.name)
-            groups.setdefault(key, []).append((path, entry))
-        progress = False
-        for (to, _), members in groups.items():
-            subject, body = orca_message([entry for _, entry in members])
-            sent = orca_send(config, to, subject, body)
-            fallback = members[0][1].get("fallback")
-            if not sent and fallback and fallback != to:  # the originating session may have ended
-                sent = orca_send(config, fallback, subject, body)
-            for path, entry in members:
-                if sent:
-                    path.unlink(missing_ok=True)
-                    progress = True
-                    continue
-                entry["attempts"] = entry.get("attempts", 0) + 1
-                if entry["attempts"] >= config["max_attempts"]:
-                    private_dir(OUTBOX / "failed")
-                    os.replace(path, OUTBOX / "failed" / path.name)
-                    orca_log(f"gave up on {entry['payload']['event']} for {entry['payload']['id']} to {to}")
-                else:
-                    atomic_json(path, entry)
-        if not progress:
-            break  # leave the rest for the next SudoDeck command or timer run
-    return 0
 
 
 def fields(item: dict) -> tuple[str, str, str, str]:
@@ -1293,7 +1253,9 @@ def deny(item: dict) -> None:
     verify(item)
     try:
         prompt = "Reason for denial (optional; blank allowed): "
-        if orca_config() and "denied" in orca_config()["events"]:
+        config = orca_config()
+        origin = item.get("queued_by") if isinstance(item.get("queued_by"), dict) else None
+        if config and "denied" in config["events"] and (origin or config["fallback_recipient"]):
             prompt = "Reason for denial (optional; sent to the queuing agent through Orca): "
         reason = input(prompt)
     except (EOFError, KeyboardInterrupt):

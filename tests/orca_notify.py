@@ -206,6 +206,30 @@ class OrcaNotifications(unittest.TestCase):
         self.sudodeck("orca-deliver")
         self.assertTrue(any("waiting over" in " ".join(c["args"]) for c in self.calls()))
 
+    def test_malformed_outbox_entry_is_parked_and_others_still_go(self):
+        # A broken outbox file next to a valid batched message is moved aside; the valid one is sent.
+        self.set_config(enabled=True, cli=str(self.fake), reviewer="bot:Reviewer", batch_seconds=0,
+                        events=["added"])
+        outbox = self.home / "orca-outbox"
+        outbox.mkdir(parents=True)
+        (outbox / "0-bad.json").write_text(json.dumps({"to": "bot:Reviewer", "batch": True}))
+        self.add()
+        calls = self.wait_calls(1)
+        self.assertEqual(self.target(calls[0]), "bot:Reviewer")
+        wait_until(lambda: (outbox / "failed" / "0-bad.json").exists())
+
+    def test_one_attempt_per_delivery_run(self):
+        # A failing recipient is tried once per run even when another recipient succeeds.
+        self.set_config(enabled=True, cli=str(self.fake), reviewer="bot:Reviewer", batch_seconds=0,
+                        max_attempts=5)
+        self.fail_file.write_text("orca_session_id:")
+        self.add()
+        self.sudodeck("review", stdin="r\n")
+        wait_until(lambda: sum("orca_session_id:" in self.target(c) for c in self.calls()) >= 1)
+        time.sleep(1)
+        entries = [json.loads(p.read_text()) for p in (self.home / "orca-outbox").glob("*.json")]
+        self.assertTrue(entries and all(e["attempts"] <= 2 for e in entries))
+
     def test_disabled_or_invalid_config_sends_nothing(self):
         # Off by default; an invalid section is logged and treated as off, and `config show` reports it.
         self.config.write_text(json.dumps({}))
