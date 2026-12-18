@@ -1,0 +1,14 @@
+{
+  "orca": {
+    "enabled": true,
+    "cli": "orca",
+    "sender": "sudodeck",
+    "reviewer": "bot:Your reviewer bot",
+    "fallback_recipient": null,
+    "events": ["added", "edited", "ran", "failed", "denied", "stale"],
+    "stale_after_hours": 24,
+    "batch_seconds": 30,
+    "timeout_seconds": 20,
+    "max_attempts": 5
+  }
+}

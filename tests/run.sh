@@ -140,5 +140,6 @@ python3 tests/presentation.py
 python3 tests/auth_retry.py
 python3 tests/interactive.py
 python3 tests/run_recovery.py
+python3 tests/orca_notify.py
 
 echo 'SudoDeck tests passed'
