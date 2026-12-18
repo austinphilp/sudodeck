@@ -554,23 +554,30 @@ def orca_send(config: dict, to: str, subject: str, body: str) -> bool:
     return True
 
 
+def orca_text(value: object) -> str:
+    """One inert line of untrusted text for a message's plain-text part (the JSON part is escaped)."""
+    return display_text(value).replace("`", "'")[:200]
+
+
 def orca_message(entries: list[dict]) -> tuple[str, str]:
     payloads = [entry["payload"] for entry in entries]
     if len(payloads) == 1 and not entries[0]["batch"]:
         p = payloads[0]
-        subject = f"SudoDeck {p['event']}: {p['title']}"
+        subject = f"SudoDeck {p['event']}: {orca_text(p['title'])}"
     else:
         added = sum(p["event"] == "added" for p in payloads)
         stale = len(payloads) - added
         parts = [f"{added} new" if added else "", f"{stale} waiting over the stale threshold" if stale else ""]
         subject = f"SudoDeck: {' and '.join(part for part in parts if part)} item(s) to review"
-    lines = [f"- {p['id']} - {p['title']}" for p in payloads]
-    body = "\n".join([ORCA_NOTICE, "", *lines, "", "```json", json.dumps(payloads, indent=1), "```"])
+    lines = [f"- {p['id']} - {orca_text(p['title'])}" for p in payloads]
+    # Backticks are escaped inside the JSON so a title cannot close the fence.
+    body = "\n".join([ORCA_NOTICE, "", *lines, "", "```json", json.dumps(payloads, indent=1).replace("`", "\\u0060"), "```"])
     return " ".join(subject.split())[:200], body
 
 
 def orca_check_stale(config: dict) -> None:
     if "stale" not in config["events"] or not config["reviewer"]:
+        atomic_json(ORCA_STATE, {"stale_notified": [], "checked_at": now()})
         return
     try:
         state = json.loads(ORCA_STATE.read_text(encoding="utf-8")) if ORCA_STATE.exists() else {}
@@ -585,6 +592,8 @@ def orca_check_stale(config: dict) -> None:
             created = dt.datetime.fromisoformat(item["created_at"])
         except (KeyError, TypeError, ValueError):
             continue
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=dt.timezone.utc)
         if item["id"] not in notified and current - created > limit:
             orca_notify("stale", item)
             notified.add(item["id"])
@@ -612,10 +621,67 @@ def maybe_start_orca_delivery() -> None:
 
 
 def orca_deliver(_: argparse.Namespace) -> int:
-    """Deliver queued notifications (also usable from a timer). One deliverer at a time."""
+    """Deliver queued notifications (also usable from a timer). One deliverer at a time.
+
+    Each message gets at most one attempt per run; what fails waits for a later run.
+    """
     config = orca_config()
     if not config:
         return 0
+    import fcntl
+    private_dir(OUTBOX)
+    handle = (OUTBOX / ".lock").open("a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0  # another deliverer is running and will pick up new entries
+    try:
+        orca_check_stale(config)
+    except Exception as exc:  # noqa: BLE001 - a bad item must not stop delivery
+        orca_log(f"stale check failed: {type(exc).__name__}: {exc}")
+    if any(b'"batch": true' in p.read_bytes() for p in OUTBOX.glob("*.json")):
+        time.sleep(config["batch_seconds"])  # let a burst of queued items go out as one message
+    tried: set[str] = set()
+    for _round in range(10):  # entries written while we send are picked up in the next round
+        paths = [p for p in sorted(OUTBOX.glob("*.json")) if p.name not in tried]
+        if not paths:
+            break
+        groups: dict[tuple, list] = {}
+        for path in paths:
+            tried.add(path.name)
+            try:
+                entry = json.loads(path.read_text(encoding="utf-8"))
+                to = entry["to"]
+                key = (to, True) if entry.get("batch") else (to, path.name)
+                groups.setdefault(key, []).append((path, entry))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                orca_log(f"dropped unreadable outbox entry {path.name}: {type(exc).__name__}")
+                path.unlink(missing_ok=True)
+        for (to, _), members in groups.items():
+            try:
+                deliver_group(config, to, members)
+            except Exception as exc:  # noqa: BLE001 - keep going with the other recipients
+                orca_log(f"delivery to {to} failed: {type(exc).__name__}: {exc}")
+    return 0
+
+
+def deliver_group(config: dict, to: str, members: list) -> None:
+    subject, body = orca_message([entry for _, entry in members])
+    sent = orca_send(config, to, subject, body)
+    fallback = members[0][1].get("fallback")
+    if not sent and fallback and fallback != to:  # the originating session may have ended
+        sent = orca_send(config, fallback, subject, body)
+    for path, entry in members:
+        if sent:
+            path.unlink(missing_ok=True)
+            continue
+        entry["attempts"] = entry.get("attempts", 0) + 1
+        if entry["attempts"] >= config["max_attempts"]:
+            private_dir(OUTBOX / "failed")
+            os.replace(path, OUTBOX / "failed" / path.name)
+            orca_log(f"gave up on {entry['payload']['event']} for {entry['payload']['id']} to {to}")
+        else:
+            atomic_json(path, entry)
     import fcntl
     private_dir(OUTBOX)
     handle = (OUTBOX / ".lock").open("a+")
@@ -1226,7 +1292,10 @@ def deny(item: dict) -> None:
     """Persist a user's decision not to execute the current queued revision."""
     verify(item)
     try:
-        reason = input("Reason for denial (optional; blank allowed): ")
+        prompt = "Reason for denial (optional; blank allowed): "
+        if orca_config() and "denied" in orca_config()["events"]:
+            prompt = "Reason for denial (optional; sent to the queuing agent through Orca): "
+        reason = input(prompt)
     except (EOFError, KeyboardInterrupt):
         print("Denial cancelled; queue unchanged.", file=sys.stderr)
         return
